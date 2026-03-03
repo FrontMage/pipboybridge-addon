@@ -1,0 +1,8 @@
+## Interface: 11200
+## Title: PipBoyBridge
+## Notes: Export player position for external PipBoy clients.
+## Author: Codex
+## Version: 0.1.0
+## SavedVariablesPerCharacter: PipBoyBridgeDB
+
+PipBoyBridge.lua

@@ -11,6 +11,8 @@ local defaults = {
 }
 
 local OVERLAY_HEARTBEAT_SEC = 8
+local BAG_DEBOUNCE_SEC = 0.20
+local BAG_HEARTBEAT_SEC = 20
 
 local _, _, _, client_build = GetBuildInfo()
 client_build = tonumber(client_build) or 11200
@@ -36,6 +38,14 @@ local state = {
   last_publish_ok = true,
   last_publish_warn = 0,
   last_overlay_send_time = 0,
+  bag_dirty = true,
+  bag_debounce_elapsed = 0,
+  bag_rev = 0,
+  last_bag_hash = "",
+  last_bag_send_time = 0,
+  last_bag_item_count = 0,
+  last_bag_publish_ok = true,
+  last_bag_warn = 0,
 }
 
 local frame = CreateFrame("Frame", "PipBoyBridgeFrame")
@@ -502,6 +512,241 @@ local function publish_overlay(force)
   end
 end
 
+local function item_id_from_link(link)
+  if not link then
+    return 0
+  end
+  local id = tonumber(string.match(link, "item:(%d+)"))
+  return id or 0
+end
+
+local aux_info_module = nil
+local aux_info_module_checked = false
+
+local function get_aux_info_module()
+  if aux_info_module_checked then
+    return aux_info_module
+  end
+  aux_info_module_checked = true
+  if not require then
+    return nil
+  end
+  local ok, mod = pcall(require, "aux.util.info")
+  if ok and type(mod) == "table" then
+    aux_info_module = mod
+  end
+  return aux_info_module
+end
+
+local function apply_getiteminfo(out, query_arg)
+  if not GetItemInfo or not query_arg then
+    return
+  end
+
+  local gi_name, _, gi_quality, _, _, gi_class, gi_subclass, _, gi_equip_loc, _, gi_sell_price = GetItemInfo(query_arg)
+  if not gi_name then
+    return
+  end
+
+  if out.name == "" then
+    out.name = gi_name or ""
+  end
+  if out.quality <= 0 then
+    out.quality = tonumber(gi_quality) or 0
+  end
+  if out.class == "" then
+    out.class = gi_class or ""
+  end
+  if out.subclass == "" then
+    out.subclass = gi_subclass or ""
+  end
+  if out.equip_loc == "" and type(gi_equip_loc) == "string" and gi_equip_loc ~= "" then
+    out.equip_loc = gi_equip_loc
+  end
+  if out.sell_price <= 0 then
+    out.sell_price = tonumber(gi_sell_price) or 0
+  end
+end
+
+local function apply_aux_info(out, item_id)
+  if item_id <= 0 then
+    return
+  end
+  local mod = get_aux_info_module()
+  if not mod then
+    return
+  end
+
+  if mod.item and (out.class == "" or out.subclass == "" or out.name == "" or out.quality <= 0 or out.equip_loc == "") then
+    local ok_item, item = pcall(mod.item, item_id)
+    if ok_item and type(item) == "table" then
+      if out.name == "" then out.name = tostring(item.name or "") end
+      if out.quality <= 0 then out.quality = tonumber(item.quality) or 0 end
+      if out.class == "" then out.class = tostring(item.class or "") end
+      if out.subclass == "" then out.subclass = tostring(item.subclass or "") end
+      if out.equip_loc == "" then out.equip_loc = tostring(item.slot or "") end
+    end
+  end
+
+  if out.sell_price <= 0 and mod.merchant_info then
+    local ok_sell, sell_price = pcall(mod.merchant_info, item_id)
+    if ok_sell then
+      out.sell_price = tonumber(sell_price) or 0
+    end
+  end
+end
+
+local function apply_rdbitems_price(out, item_id)
+  if out.sell_price > 0 or item_id <= 0 then
+    return
+  end
+  if type(RDbItems) ~= "table" or type(RDbItems.item) ~= "table" then
+    return
+  end
+  local entry = RDbItems.item[item_id]
+  if type(entry) ~= "table" then
+    return
+  end
+  out.sell_price = tonumber(entry[4]) or 0
+  if out.name == "" then
+    local locale_idx = (GetLocale and GetLocale() == "zhCN") and 2 or 1
+    out.name = tostring(entry[locale_idx] or "")
+  end
+end
+
+local function apply_sellvalues_price(out, item_id)
+  if out.sell_price > 0 or item_id <= 0 then
+    return
+  end
+  if type(SellValues) ~= "table" then
+    return
+  end
+  out.sell_price = tonumber(SellValues[item_id]) or 0
+end
+
+local function resolve_item_meta(item_link, item_id)
+  local out = {
+    name = "",
+    quality = 0,
+    class = "",
+    subclass = "",
+    equip_loc = "",
+    sell_price = 0,
+  }
+
+  apply_getiteminfo(out, item_link)
+  if item_id > 0 then
+    apply_getiteminfo(out, item_id)
+  end
+  apply_aux_info(out, item_id)
+  apply_rdbitems_price(out, item_id)
+  apply_sellvalues_price(out, item_id)
+
+  if out.quality < 0 then out.quality = 0 end
+  if out.sell_price < 0 then out.sell_price = 0 end
+  return out
+end
+
+local function build_bag_payload(rev)
+  local items = {}
+  local hash_parts = {}
+  local item_count = 0
+
+  for bag = 0, 4 do
+    local bag_size = GetContainerNumSlots(bag)
+    if bag_size and bag_size > 0 then
+      for slot = 1, bag_size do
+        local texture, stack_count = GetContainerItemInfo(bag, slot)
+        local item_link = GetContainerItemLink(bag, slot)
+        if item_link then
+          local count = tonumber(stack_count) or 1
+          if count < 1 then
+            count = 1
+          end
+          local item_id = item_id_from_link(item_link)
+          local icon_tex = texture or ""
+          local meta = resolve_item_meta(item_link, item_id)
+          local item_name = meta.name or ""
+          local item_quality = tonumber(meta.quality) or 0
+          local item_class = meta.class or ""
+          local item_subclass = meta.subclass or ""
+          local item_equip_loc = meta.equip_loc or ""
+          local item_sell_price = tonumber(meta.sell_price) or 0
+
+          item_count = item_count + 1
+          items[item_count] = string.format(
+            "{\"bag\":%d,\"slot\":%d,\"item_id\":%d,\"count\":%d,\"icon_tex\":\"%s\",\"link\":\"%s\",\"name\":\"%s\",\"quality\":%d,\"item_class\":\"%s\",\"item_subclass\":\"%s\",\"equip_loc\":\"%s\",\"sell_price\":%d}",
+            bag,
+            slot,
+            item_id,
+            count,
+            json_escape(icon_tex),
+            json_escape(item_link),
+            json_escape(item_name),
+            item_quality,
+            json_escape(item_class),
+            json_escape(item_subclass),
+            json_escape(item_equip_loc),
+            item_sell_price
+          )
+
+          hash_parts[item_count] = string.format(
+            "%d:%d:%d:%d:%s",
+            bag,
+            slot,
+            item_id,
+            count,
+            item_link
+          )
+        end
+      end
+    end
+  end
+
+  local payload = string.format(
+    "{\"type\":\"bag_sync\",\"ts\":%d,\"rev\":%d,\"bank_known\":0,\"item_count\":%d,\"items\":[%s]}",
+    now_millis(),
+    rev or 1,
+    item_count,
+    table.concat(items, ",")
+  )
+  local hash = table.concat(hash_parts, ";")
+  return payload, hash, item_count
+end
+
+local function publish_bag(force)
+  if not PipBoyBridgeDB.enabled then
+    return false
+  end
+
+  local next_rev = state.bag_rev + 1
+  local payload, hash, item_count = build_bag_payload(next_rev)
+  if not payload then
+    return false
+  end
+
+  local now_sec = GetTime()
+  if (not force) and hash == state.last_bag_hash and state.last_bag_send_time > 0 and (now_sec - state.last_bag_send_time) < BAG_HEARTBEAT_SEC then
+    return true
+  end
+
+  local ok = PipBoy_Publish(payload)
+  state.last_bag_publish_ok = ok and true or false
+
+  if ok then
+    state.bag_rev = next_rev
+    state.last_bag_hash = hash
+    state.last_bag_send_time = now_sec
+    state.last_bag_item_count = item_count or 0
+  else
+    if (now_sec - state.last_bag_warn) > 5 then
+      state.last_bag_warn = now_sec
+      msg("bag publish failed; check PipBoyBridge.dll native bridge and UDP bind")
+    end
+  end
+  return ok and true or false
+end
+
 function PipBoy_Init(bind_ip, bind_port)
   if bind_ip and bind_ip ~= "" then
     PipBoyBridgeDB.bind_ip = tostring(bind_ip)
@@ -624,13 +869,16 @@ end
 
 local function report_status()
   msg(string.format(
-    "enabled=%s rate=%.2fs overlay_rate=%.2fs bind=%s:%d publishOK=%s nativeInit=%s nativePub=%s nativeOv=%s nativeIme=%s nativePing=%s rotateMinimap=%s minimapArrow=%s imeFocus=%s imeBox=%s",
+    "enabled=%s rate=%.2fs overlay_rate=%.2fs bind=%s:%d publishOK=%s bagOK=%s bagItems=%d bagRev=%d nativeInit=%s nativePub=%s nativeOv=%s nativeIme=%s nativePing=%s rotateMinimap=%s minimapArrow=%s imeFocus=%s imeBox=%s",
     tostring(PipBoyBridgeDB.enabled),
     PipBoyBridgeDB.rate,
     PipBoyBridgeDB.overlay_rate,
     PipBoyBridgeDB.bind_ip,
     PipBoyBridgeDB.bind_port,
     tostring(state.last_publish_ok),
+    tostring(state.last_bag_publish_ok),
+    tonumber(state.last_bag_item_count) or 0,
+    tonumber(state.bag_rev) or 0,
     tostring(PipBoy_NativeInit ~= nil),
     tostring(PipBoy_NativePublish ~= nil),
     tostring(PipBoy_NativePublishOverlay ~= nil),
@@ -713,6 +961,14 @@ local function command_handler(input)
     return
   end
 
+  if cmd == "bagsync" then
+    state.bag_dirty = true
+    state.bag_debounce_elapsed = BAG_DEBOUNCE_SEC
+    local ok = publish_bag(true)
+    msg(string.format("bag sync forced ok=%s", tostring(ok)))
+    return
+  end
+
   if cmd == "ping" then
     if not PipBoy_NativePing then
       msg("native ping unavailable (DLL not registered yet)")
@@ -723,11 +979,12 @@ local function command_handler(input)
     return
   end
 
-  msg("commands: /pipboy on|off|rate <sec>|bind <ip> <port>|status|ping")
+  msg("commands: /pipboy on|off|rate <sec>|bind <ip> <port>|status|ping|bagsync")
 end
 
 frame:RegisterEvent("PLAYER_ENTERING_WORLD")
 frame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
+frame:RegisterEvent("BAG_UPDATE")
 frame:SetScript("OnEvent", function()
   local is_first_enter = (event == "PLAYER_ENTERING_WORLD" and not state.initialized)
   ensure_defaults()
@@ -736,6 +993,8 @@ frame:SetScript("OnEvent", function()
   hook_chat_editbox()
   if is_first_enter then
     state.initialized = true
+    state.bag_dirty = true
+    state.bag_debounce_elapsed = 0
     local ok = PipBoy_Init(PipBoyBridgeDB.bind_ip, PipBoyBridgeDB.bind_port)
     if ok then
       msg("bridge initialized (native)")
@@ -745,6 +1004,10 @@ frame:SetScript("OnEvent", function()
   end
 
   if state.initialized and PipBoyBridgeDB.enabled then
+    if event == "BAG_UPDATE" then
+      state.bag_dirty = true
+      state.bag_debounce_elapsed = 0
+    end
     if event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
       if event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
         state.overlay_retry_elapsed = 0
@@ -761,6 +1024,24 @@ frame:SetScript("OnUpdate", function()
   state.elapsed = state.elapsed + arg1
   state.overlay_elapsed = state.overlay_elapsed + arg1
   state.overlay_retry_elapsed = state.overlay_retry_elapsed + arg1
+  state.bag_debounce_elapsed = state.bag_debounce_elapsed + arg1
+
+  if PipBoyBridgeDB.enabled then
+    if state.bag_dirty then
+      if state.bag_debounce_elapsed >= BAG_DEBOUNCE_SEC then
+        if publish_bag(true) then
+          state.bag_dirty = false
+        end
+        state.bag_debounce_elapsed = 0
+      end
+    else
+      local now_sec = GetTime()
+      if state.last_bag_send_time <= 0 or (now_sec - state.last_bag_send_time) >= BAG_HEARTBEAT_SEC then
+        publish_bag(true)
+      end
+    end
+  end
+
   if state.elapsed < PipBoyBridgeDB.rate then
     if state.overlay_elapsed >= PipBoyBridgeDB.overlay_rate then
       state.overlay_elapsed = 0

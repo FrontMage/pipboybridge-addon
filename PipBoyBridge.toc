@@ -6,3 +6,4 @@
 ## SavedVariablesPerCharacter: PipBoyBridgeDB
 
 PipBoyBridge.lua
+Bindings.xml

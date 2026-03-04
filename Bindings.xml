@@ -1,0 +1,5 @@
+<Bindings>
+    <Binding name="PIPBOY_USE_QUEUED_ITEM" header="PIPBOYBRIDGE">
+        PipBoy_UseQueuedItem()
+    </Binding>
+</Bindings>

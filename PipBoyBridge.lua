@@ -8,6 +8,8 @@ local defaults = {
   overlay_rate = 1.0,
   bind_ip = "0.0.0.0",
   bind_port = 38442,
+  auto_bind = true,
+  bind_key = "F8",
 }
 
 local OVERLAY_HEARTBEAT_SEC = 8
@@ -35,6 +37,9 @@ local state = {
   ime_box_name = "",
   chat_hooked = false,
   last_ime_seq = 0,
+  last_item_use_seq = 0,
+  last_item_use_ok = true,
+  last_item_use_warn = 0,
   last_publish_ok = true,
   last_publish_warn = 0,
   last_overlay_send_time = 0,
@@ -49,6 +54,9 @@ local state = {
 }
 
 local frame = CreateFrame("Frame", "PipBoyBridgeFrame")
+
+BINDING_HEADER_PIPBOYBRIDGE = "PipBoyBridge"
+BINDING_NAME_PIPBOY_USE_QUEUED_ITEM = "Use Queued PipBoy Item"
 
 local function msg(text)
   if DEFAULT_CHAT_FRAME then
@@ -87,6 +95,8 @@ local function ensure_defaults()
   if PipBoyBridgeDB.bind_port < 1024 or PipBoyBridgeDB.bind_port > 65535 then
     PipBoyBridgeDB.bind_port = defaults.bind_port
   end
+  PipBoyBridgeDB.auto_bind = PipBoyBridgeDB.auto_bind and true or false
+  PipBoyBridgeDB.bind_key = string.upper(tostring(PipBoyBridgeDB.bind_key or defaults.bind_key))
 end
 
 local function native_ok_value(ret)
@@ -432,6 +442,116 @@ local function process_ime_import()
 
   local submit = parse_json_int(raw, "submit")
   insert_ime_text(text, submit and submit ~= 0)
+end
+
+function PipBoy_UseQueuedItem()
+  local bag = tonumber(PIPBOY_BAG)
+  local slot = tonumber(PIPBOY_SLOT)
+  if not bag or not slot then
+    msg("queued item empty")
+    return
+  end
+  if not UseContainerItem then
+    msg("UseContainerItem unavailable")
+    return
+  end
+  UseContainerItem(bag, slot, 1)
+end
+
+local function use_bag_item(bag, slot)
+  if not bag or not slot then
+    return false, "missing bag/slot"
+  end
+  if bag < 0 or bag > 11 then
+    return false, "invalid bag"
+  end
+  if slot <= 0 or slot > 200 then
+    return false, "invalid slot"
+  end
+
+  PIPBOY_BAG = bag
+  PIPBOY_SLOT = slot
+
+  if not PipBoy_NativeTriggerHotkey then
+    return false, "PipBoy_NativeTriggerHotkey unavailable"
+  end
+
+  local ok_hotkey, ret_hotkey = pcall(PipBoy_NativeTriggerHotkey)
+  if not ok_hotkey then
+    return false, tostring(ret_hotkey or "PipBoy_NativeTriggerHotkey failed")
+  end
+  if ret_hotkey == nil or ret_hotkey == "0" or ret_hotkey == 0 or ret_hotkey == false then
+    return false, "PipBoy_NativeTriggerHotkey returned nil/0"
+  end
+  return true, "PipBoy_NativeTriggerHotkey"
+end
+
+local function apply_auto_binding(force)
+  local key
+  local current
+  local ok
+  if not PipBoyBridgeDB.auto_bind then
+    return false, "auto bind disabled"
+  end
+  if not SetBinding or not SaveBindings or not GetCurrentBindingSet then
+    return false, "binding api unavailable"
+  end
+
+  key = string.upper(tostring(PipBoyBridgeDB.bind_key or ""))
+  if key == "" then
+    return false, "bind key empty"
+  end
+
+  if not force and GetBindingAction then
+    current = GetBindingAction(key)
+    if current == "PIPBOY_USE_QUEUED_ITEM" then
+      return true, nil
+    end
+  end
+
+  ok = SetBinding(key, "PIPBOY_USE_QUEUED_ITEM")
+  if not ok then
+    return false, "SetBinding failed"
+  end
+  SaveBindings(GetCurrentBindingSet())
+  return true, nil
+end
+
+local function process_item_use_import()
+  local raw = nil
+
+  if PipBoy_NativePollItemUse then
+    local ok, ret = pcall(PipBoy_NativePollItemUse)
+    if ok then
+      raw = ret
+    end
+  end
+
+  if not raw or raw == "" then
+    return
+  end
+
+  local seq = parse_json_int(raw, "seq")
+  if not seq or seq <= 0 or seq == state.last_item_use_seq then
+    return
+  end
+  state.last_item_use_seq = seq
+
+  local bag = parse_json_int(raw, "bag")
+  local slot = parse_json_int(raw, "slot")
+  if not bag or not slot then
+    return
+  end
+
+  local ok_use, src_or_err = use_bag_item(bag, slot)
+  state.last_item_use_ok = ok_use and true or false
+  if not ok_use then
+    local now = GetTime()
+    if (now - state.last_item_use_warn) > 1.5 then
+      state.last_item_use_warn = now
+      msg(string.format("item use failed bag=%d slot=%d reason=%s", bag, slot, tostring(src_or_err)))
+    end
+  end
 end
 
 local function build_overlay_payload()
@@ -869,20 +989,24 @@ end
 
 local function report_status()
   msg(string.format(
-    "enabled=%s rate=%.2fs overlay_rate=%.2fs bind=%s:%d publishOK=%s bagOK=%s bagItems=%d bagRev=%d nativeInit=%s nativePub=%s nativeOv=%s nativeIme=%s nativePing=%s rotateMinimap=%s minimapArrow=%s imeFocus=%s imeBox=%s",
+    "enabled=%s rate=%.2fs overlay_rate=%.2fs bind=%s:%d autoBind=%s key=%s publishOK=%s bagOK=%s itemUseOK=%s bagItems=%d bagRev=%d nativeInit=%s nativePub=%s nativeOv=%s nativeIme=%s nativeHotkey=%s nativePing=%s rotateMinimap=%s minimapArrow=%s imeFocus=%s imeBox=%s",
     tostring(PipBoyBridgeDB.enabled),
     PipBoyBridgeDB.rate,
     PipBoyBridgeDB.overlay_rate,
     PipBoyBridgeDB.bind_ip,
     PipBoyBridgeDB.bind_port,
+    tostring(PipBoyBridgeDB.auto_bind),
+    tostring(PipBoyBridgeDB.bind_key),
     tostring(state.last_publish_ok),
     tostring(state.last_bag_publish_ok),
+    tostring(state.last_item_use_ok),
     tonumber(state.last_bag_item_count) or 0,
     tonumber(state.bag_rev) or 0,
     tostring(PipBoy_NativeInit ~= nil),
     tostring(PipBoy_NativePublish ~= nil),
     tostring(PipBoy_NativePublishOverlay ~= nil),
     tostring(PipBoy_NativePollIme ~= nil),
+    tostring(PipBoy_NativeTriggerHotkey ~= nil),
     tostring(PipBoy_NativePing ~= nil),
     tostring(state.rotate_minimap),
     tostring(state.minimaparrow ~= nil),
@@ -897,6 +1021,7 @@ local function on_update()
   end
   hook_chat_editbox()
   process_ime_import()
+  process_item_use_import()
   local payload = build_payload()
   if payload then
     local ok = PipBoy_Publish(payload)
@@ -912,8 +1037,10 @@ local function on_update()
 end
 
 local function command_handler(input)
-  input = string.lower(input or "")
-  local cmd, arg = string.match(input, "^(%S+)%s*(.-)$")
+  local raw_input = tostring(input or "")
+  local cmd, arg = string.match(raw_input, "^(%S+)%s*(.-)$")
+  cmd = string.lower(tostring(cmd or ""))
+  arg = arg or ""
   if not cmd or cmd == "" then
     report_status()
     return
@@ -961,6 +1088,35 @@ local function command_handler(input)
     return
   end
 
+  if cmd == "autobind" then
+    local v = string.lower(tostring(arg or ""))
+    if v == "on" then
+      PipBoyBridgeDB.auto_bind = true
+      local ok, err = apply_auto_binding(true)
+      msg(string.format("autobind enabled ok=%s err=%s key=%s", tostring(ok), tostring(err), tostring(PipBoyBridgeDB.bind_key)))
+      return
+    end
+    if v == "off" then
+      PipBoyBridgeDB.auto_bind = false
+      msg("autobind disabled")
+      return
+    end
+    msg("usage: /pipboy autobind on|off")
+    return
+  end
+
+  if cmd == "bindkey" then
+    local key = string.upper(string.gsub(tostring(arg or ""), "^%s*(.-)%s*$", "%1"))
+    if key == "" then
+      msg("usage: /pipboy bindkey <KEY>")
+      return
+    end
+    PipBoyBridgeDB.bind_key = key
+    local ok, err = apply_auto_binding(true)
+    msg(string.format("bindkey=%s ok=%s err=%s", key, tostring(ok), tostring(err)))
+    return
+  end
+
   if cmd == "bagsync" then
     state.bag_dirty = true
     state.bag_debounce_elapsed = BAG_DEBOUNCE_SEC
@@ -979,7 +1135,17 @@ local function command_handler(input)
     return
   end
 
-  msg("commands: /pipboy on|off|rate <sec>|bind <ip> <port>|status|ping|bagsync")
+  if cmd == "bindstatus" then
+    local key = tostring(PipBoyBridgeDB.bind_key or "F8")
+    local action = ""
+    if GetBindingAction then
+      action = GetBindingAction(key) or ""
+    end
+    msg(string.format("%s action=%s queued=%s/%s", tostring(key), tostring(action), tostring(PIPBOY_BAG), tostring(PIPBOY_SLOT)))
+    return
+  end
+
+  msg("commands: /pipboy on|off|rate <sec>|bind <ip> <port>|status|ping|bagsync|bindstatus|autobind on|off|bindkey <KEY>")
 end
 
 frame:RegisterEvent("PLAYER_ENTERING_WORLD")
@@ -995,6 +1161,12 @@ frame:SetScript("OnEvent", function()
     state.initialized = true
     state.bag_dirty = true
     state.bag_debounce_elapsed = 0
+    if PipBoyBridgeDB.auto_bind then
+      local _, bind_err = apply_auto_binding(false)
+      if bind_err then
+        msg("autobind: " .. tostring(bind_err))
+      end
+    end
     local ok = PipBoy_Init(PipBoyBridgeDB.bind_ip, PipBoyBridgeDB.bind_port)
     if ok then
       msg("bridge initialized (native)")

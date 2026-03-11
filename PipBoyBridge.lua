@@ -758,15 +758,76 @@ local function build_quest_markers_payload()
   local map_name = GetMapInfo() or ""
   local zone_name = GetRealZoneText() or ""
   local map_id = 0
+  local map_w = 0
+  local map_h = 0
+  local player_x = 0
+  local player_y = 0
   local marker_count = 0
   local filtered_available = 0
   local filtered_complete = 0
   local markers = {}
   local hash_parts = {}
 
-  if pfMap and pfMap.GetMapID then
-    map_id = tonumber(pfMap:GetMapID()) or 0
+  local function resolve_map_id()
+    local function safe_to_number(v)
+      local t = type(v)
+      if t == "number" then
+        return v
+      end
+      if t == "string" then
+        return tonumber(v)
+      end
+      return nil
+    end
+
+    local id = 0
+    if pfMap and pfMap.GetMapID then
+      local raw = pfMap:GetMapID()
+      id = safe_to_number(raw) or 0
+    end
+    if id <= 0 and pfMap and pfMap.GetMapIDByName then
+      local raw_zone = pfMap:GetMapIDByName(zone_name)
+      id = safe_to_number(raw_zone) or 0
+      if id <= 0 then
+        local raw_map = pfMap:GetMapIDByName(map_name)
+        id = safe_to_number(raw_map) or 0
+      end
+    end
+    return id
   end
+
+  local function resolve_minimap_size(id)
+    if not id or id <= 0 then
+      return nil, nil
+    end
+    local sizes = nil
+    if pfMap and pfMap.minimap_sizes then
+      sizes = pfMap.minimap_sizes[id] or pfMap.minimap_sizes[tostring(id)]
+    end
+    if (not sizes) and pfDB and pfDB["minimap"] then
+      sizes = pfDB["minimap"][id] or pfDB["minimap"][tostring(id)]
+    end
+    if type(sizes) ~= "table" then
+      return nil, nil
+    end
+    local w = tonumber(sizes[1]) or 0
+    local h = tonumber(sizes[2]) or 0
+    if w <= 0 or h <= 0 then
+      return nil, nil
+    end
+    return w, h
+  end
+
+  map_id = resolve_map_id()
+  local resolved_w, resolved_h = resolve_minimap_size(map_id)
+  if resolved_w and resolved_h then
+    map_w = resolved_w
+    map_h = resolved_h
+  end
+
+  local px, py = GetPlayerMapPosition("player")
+  player_x = normalize_percent_coord(px) or 0
+  player_y = normalize_percent_coord(py) or 0
 
   local node_map = nil
   if map_id > 0 and pfMap and pfMap.nodes and pfMap.nodes["PFQUEST"] then
@@ -840,11 +901,15 @@ local function build_quest_markers_payload()
   end
 
   local payload = string.format(
-    "{\"type\":\"quest_markers_sync\",\"ts\":%d,\"map\":\"%s\",\"zone\":\"%s\",\"map_id\":%d,\"count\":%d,\"markers\":[%s]}",
+    "{\"type\":\"quest_markers_sync\",\"ts\":%d,\"map\":\"%s\",\"zone\":\"%s\",\"map_id\":%d,\"map_w\":%.3f,\"map_h\":%.3f,\"player_x\":%.6f,\"player_y\":%.6f,\"count\":%d,\"markers\":[%s]}",
     now_millis(),
     json_escape(map_name),
     json_escape(zone_name),
     map_id,
+    map_w,
+    map_h,
+    player_x,
+    player_y,
     marker_count,
     table.concat(markers, ",")
   )
